@@ -23,7 +23,7 @@
 //            it self-spawns/attaches a proxy and routes traffic via HTTPS_PROXY +
 //            SSL_CERT_FILE (combined CA bundle), the same wire path as `bili hermes`;
 //            enablement is delegated to `hermes plugins enable`)
-//   zcode    ~/.zcode/cli/config.json  hooks.enabled + SessionStart hook +
+//   zcode    <zcodeDataRoot>/cli/config.json  hooks.enabled + SessionStart hook +
 //            mcp.servers.bili (stdio MCP); provider-store routing happens
 //            per-session, see src/zcode/ (no URL frozen at install time)
 //   workbuddy ~/.workbuddy/settings.json  env.CODEBUDDY_BASE_URL wraps the
@@ -40,7 +40,7 @@ import crypto from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { applyEdits, modify as jsoncModify, parse as jsoncParse, type ParseError } from "jsonc-parser";
-import { resolveDshHome, resolveHermesHome, resolveKimiHome, resolvePiHome, readClaudeSettings } from "./client-config.js";
+import { resolveDshHome, resolveHermesHome, resolveKimiHome, resolvePiHome, readClaudeSettings, zcodeDataRoot } from "./client-config.js";
 import { stripBiliWrappers, vertexBaseUrlForLocation } from "./vertex.js";
 import { resolveClaudeNativePort } from "./config.js";
 import { isPidAlive, isProxyInstanceFile, lanePreferredPort, readProxyInstanceFile } from "./instance.js";
@@ -217,253 +217,7 @@ export function isBiliPiEntry(entry: string, root: string): boolean {
 // #925 pi form of the npm-standard entry: for npm installs (package root
 // under node_modules) the settings entry is the pi-managed npm spec, not
 // the machine-local abs path — pi auto-installs it at startup (resource
-// loader resolve() installs missing npm sources), `pi update` upgrades it,
-// and the config survives node prefix moves across machines. A dev/checkout
-// install keeps the abs root (pi loads local package dirs directly).
-export const PI_NPM_ENTRY = "npm:billion-context";
-
-export function piEntryFor(root: string): string {
-    return isNpmInstallForm(root) ? PI_NPM_ENTRY : root;
-}
-
-// #3131: pi's packages[] legally mixes string specs ("npm:x", package paths)
-// with object entries ({source: "…"}). Only STRING entries can identify a
-// bili install, so every matcher works on strings alone. The old code ran
-// the whole array through String() and wrote it back — each object became
-// "[object Object]" and users' local packages were silently destroyed.
-export function piPackageStrings(packages: unknown): string[] {
-    return Array.isArray(packages) ? packages.filter((p): p is string => typeof p === "string") : [];
-}
-
-function isBiliPiString(p: unknown, root: string): boolean {
-    return typeof p === "string" && isPiEntry(p, root);
-}
-
-export type LaneInstallSpec =
-    | { kind: "version"; value: string }
-    | { kind: "git"; root: string; ref: string; label: string };
-
-function piInstall(spec?: LaneInstallSpec): string {
-    const root = selfPackageRoot();
-    const file = piSettingsFile();
-    const settings = readJson(file);
-    const rawPackages = Array.isArray(settings.packages) ? (settings.packages as unknown[]) : [];
-    const strings = piPackageStrings(settings.packages);
-    let entry: string;
-    let specNote = "";
-    if (spec?.kind === "version") {
-        // pi-managed PINNED spec: pi installs billion-context@<ver> itself at
-        // startup and `pi update` honors the pin (it keeps the @ver suffix),
-        // so the lane stays on the chosen version across node prefix moves.
-        entry = `npm:billion-context@${spec.value}`;
-        specNote = ` (pinned npm spec — pi installs billion-context@${spec.value} at startup; \`pi update\` keeps the pin)`;
-    } else if (spec?.kind === "git") {
-        if (!fs.existsSync(path.join(spec.root, "package.json"))) {
-            throw new Error(`pi: git spec copy not found or incomplete: ${spec.root} (rebuild it — the lane copy is missing package.json)`);
-        }
-        entry = path.resolve(spec.root);
-        specNote = ` (git pin: ${spec.label} -> ${entry}; machine-local, like a checkout install)`;
-    } else {
-        entry = piEntryFor(root);
-    }
-    if (strings.includes(entry)) return `pi: already installed (${file})`;
-    const removed = strings.filter((p) => isPiEntry(p, root));
-    const kept = rawPackages.filter((p) => !isBiliPiString(p, root));
-    kept.push(entry);
-    settings.packages = kept;
-    writeJson(file, settings);
-    // #788: dropped entries must be visible — silently replacing a documented
-    // setup (npm:billion-context-pi) left users with no compression and no
-    // idea their config changed. Project-scope reminder mirrors the opencode
-    // installer's LOCAL-scope note: a `pi install -l` entry lives in
-    // <project>/.pi/settings.json, which this global strip never touches.
-    const note = removed.length > 0
-        ? `\npi: replaced existing entries: ${removed.join(", ")}`
-          + "\npi: also check <project>/.pi/settings.json — a project-scope billion-context-pi entry (pi install -l) lives there, not in this global settings"
-        : "";
-    const form = entry === PI_NPM_ENTRY ? " (pi-managed — pi installs it; the proxy self-refreshes it via `pi update --extension npm:billion-context`, or run that manually)" : "";
-    return `pi: installed -> ${file} packages += ${entry}${specNote}${form}${note}`;
-}
-
-function piRemove(): string {
-    const root = selfPackageRoot();
-    const file = piSettingsFile();
-    const settings = readJson(file);
-    const rawPackages = Array.isArray(settings.packages) ? (settings.packages as unknown[]) : [];
-    const removed = piPackageStrings(settings.packages).filter((p) => isPiEntry(p, root));
-    if (removed.length === 0) return `pi: not installed (${file})`;
-    settings.packages = rawPackages.filter((p) => !isBiliPiString(p, root));
-    writeJson(file, settings);
-    // #788: same visibility rule as install — removed entries are reported.
-    return `pi: removed from ${file}\npi: removed entries: ${removed.join(", ")}`;
-}
-
-function piStatus(): string {
-    const root = selfPackageRoot();
-    const list = piPackageStrings(readJson(piSettingsFile()).packages);
-    // Any entry that loads THIS package's plugin counts (npm: form or abs
-    // root); the legacy billion-context-pi package deliberately does not.
-    return list.some((p) => isBiliPiEntry(p, root) || p === piEntryFor(root)) ? "installed" : "not installed";
-}
-
-// — omp ———————————————————————————————————————————————————————————————
-
-// An extensions entry that loads the bili omp plugin (any install): a path
-// ending in dist/agent/omp.js (thin launcher-mode form) or
-// dist/agent/omp-native.js (self-spawning native form, #957). Shared by
-// install/remove/status and the launcher's loader check so all four agree on
-// what "installed" means.
-const OMP_ENTRY_RE = /[\\/]dist[\\/]agent[\\/]omp(-native)?\.js$/;
-
-// Line indices of the `- ` items inside the top-level `extensions:` block.
-// The block starts at the column-0 `extensions:` key and ends at the first
-// non-blank, non-comment line that is not a list item. Returns [] when there
-// is no top-level key or when it appears more than once (ambiguous — refuse
-// to guess). Matching is scoped to this block, so a same-valued line under
-// any other key is never counted as installed and never removed.
-function ompExtensionItemLines(text: string): number[] {
-    const lines = text.split("\n");
-    let keyIdx = -1;
-    for (let i = 0; i < lines.length; i++) {
-        if (/^extensions:(\s+(#.*)?)?$/.test(lines[i]!)) {
-            if (keyIdx !== -1) return [];
-            keyIdx = i;
-        }
-    }
-    if (keyIdx === -1) return [];
-    const items: number[] = [];
-    for (let i = keyIdx + 1; i < lines.length; i++) {
-        const t = lines[i]!.trimStart();
-        if (t === "" || t.startsWith("#")) continue;
-        if (t === "-" || t.startsWith("- ")) items.push(i);
-        else break;
-    }
-    return items;
-}
-
-// The config.yml the plugin commands read/write. When PI_CODING_AGENT_DIR
-// points at a bili overlay (<home>-bili, created by `bili omp`), redirect to
-// the real home: the overlay's config.yml may be a stale copy (a merge
-// conflict leaves a .bili-conflict instead of the live file), so editing it
-// would silently miss the real config. A note is printed so the user sees
-// which file was actually touched.
-function ompConfigFile(): string {
-    const raw = process.env.PI_CODING_AGENT_DIR?.trim();
-    if (raw && raw.length > 0) {
-        if (raw.endsWith("-bili") && raw.length > "-bili".length) {
-            const realHome = raw.slice(0, -"-bili".length);
-            process.stderr.write(
-                `bili plugin: PI_CODING_AGENT_DIR points at the bili overlay ${raw} — operating on the real omp home ${realHome} instead\n`,
-            );
-            return path.join(realHome, "config.yml");
-        }
-        return path.join(raw, "config.yml");
-    }
-    return path.join(os.homedir(), ".omp", "agent", "config.yml");
-}
-
-function ompExtensionPath(): string {
-    return path.join(selfPackageRoot(), "dist", "agent", "omp-native.js");
-}
-
-function ompEntryValue(line: string): string {
-    return line.replace(/#.*$/, "").trim().replace(/^-\s*/, "").replace(/^["']|["']$/g, "").trim();
-}
-
-// A bili omp entry that actually loads: matches our entry shape AND the target
-// file exists on disk (stale entries from a moved install don't count).
-function ompEntryLoadable(value: string): boolean {
-    return OMP_ENTRY_RE.test(value) && fs.existsSync(value);
-}
-
-function ompRemove(): string {
-    const file = ompConfigFile();
-    if (!fs.existsSync(file)) return `omp: not installed (${file})`;
-    const text = fs.readFileSync(file, "utf8");
-    const lines = text.split("\n");
-    const drop = new Set(
-        ompExtensionItemLines(text).filter((i) => OMP_ENTRY_RE.test(ompEntryValue(lines[i]!))),
-    );
-    if (drop.size === 0) return `omp: not installed (${file})`;
-    const cleaned = lines.filter((_, i) => !drop.has(i)).join("\n");
-    writeConfigText(file, cleaned);
-    return `omp: removed from ${file}`;
-}
-
-function ompInstall(): string {
-    const file = ompConfigFile();
-    const entry = ompExtensionPath();
-    requireDistFile(entry);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    let text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-    // Exactly one bili owner after install (#957): a lone native entry → done.
-    // Any other bili entry — pre-#957 thin dist/agent/omp.js installs or stale
-    // duplicates — is dropped and replaced by the insert below, so an old
-    // install upgrades to native mode on re-install.
-    let replaced: string[] = [];
-    {
-        const lines = text.split("\n");
-        const ours = new Set<number>();
-        for (const i of ompExtensionItemLines(text)) {
-            const v = ompEntryValue(lines[i]!);
-            if (!OMP_ENTRY_RE.test(v)) continue;
-            ours.add(i);
-            if (v !== entry) replaced.push(v);
-        }
-        if (ours.size === 1 && [...ours].every((i) => ompEntryValue(lines[i]!) === entry)) {
-            return `omp: already installed (${file})`;
-        }
-        if (ours.size > 0) text = lines.filter((_, i) => !ours.has(i)).join("\n");
-    }
-    const keyCount = (text.match(/^extensions:/gm) ?? []).length;
-    if (keyCount > 1) throw new Error(`${file}: multiple \`extensions:\` keys — fix the file first, refusing to edit`);
-    if (/^extensions:\s*\S/m.test(text) && !/^extensions:\s*$/m.test(text)) {
-        throw new Error(`${file}: \`extensions:\` uses flow style or an inline value; convert it to a block list first, refusing to edit`);
-    }
-    let out: string;
-    const extMatch = /^extensions:\s*$/m.exec(text);
-    if (extMatch !== null) {
-        const afterKey = text.indexOf("\n", extMatch.index);
-        const rest = afterKey < 0 ? "" : text.slice(afterKey + 1);
-        const firstNonList = rest.search(/^(?!\s*-\s)\S/m);
-        const existingIndent = /^(\s*)-\s\S/m.exec(rest)?.[1] ?? "  ";
-        let head: string;
-        let tail: string;
-        if (firstNonList >= 0) {
-            head = text.slice(0, afterKey + 1 + firstNonList);
-            tail = text.slice(afterKey + 1 + firstNonList);
-        } else {
-            head = text.length === 0 || text.endsWith("\n") ? text : text + "\n";
-            tail = "";
-        }
-        out = `${head}${existingIndent}- ${entry}\n${tail}`;
-    } else {
-        out = text.endsWith("\n") || text.length === 0 ? text : text + "\n";
-        out += `extensions:\n  - ${entry}\n`;
-    }
-    const outLines = out.split("\n");
-    const occurrences = ompExtensionItemLines(out).filter((i) => ompEntryValue(outLines[i]!) === entry).length;
-    if (occurrences !== 1) {
-        throw new Error(`${file}: edit would leave ${occurrences} copies of the entry — aborting without writing`);
-    }
-    backupBeforeWrite(file);
-    fs.writeFileSync(file, out);
-    try {
-        fs.writeFileSync(`${file}.bili-last`, `${hashText(out)}\n`);
-    } catch {}
-    const note = replaced.length > 0 ? ` (replaced ${replaced.join(", ")})` : "";
-    return `omp: installed -> ${file} extensions += ${entry}${note}`;
-}
-
-function ompStatus(): string {
-    const file = ompConfigFile();
-    const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-    const lines = text.split("\n");
-    let broken = false;
-    for (const i of ompExtensionItemLines(text)) {
-        const v = ompEntryValue(lines[i]!);
-        if (!OMP_ENTRY_RE.test(v)) continue;
-        if (fs.existsSync(v)) return "installed";
+// loader resolve() in(fs.existsSync(v)) return "installed";
         broken = true;
     }
     return broken ? "broken" : "not installed";
@@ -2175,14 +1929,17 @@ function hermesStatus(): string {
 
 // — zcode (#1145) ————————————————————————————————————————————————
 // Native posture (claude#964 + kimi#963 combo): managed hook/MCP entries in
-// ~/.zcode/cli/config.json point at THIS install's dist; provider-store
+// <zcodeDataRoot>/cli/config.json point at THIS install's dist; provider-store
 // routing happens per-session in src/zcode/, so no URL is frozen here.
 
 const ZCODE_HOOK_ENTRY_RE = /(?:^|[\\/])zcode[\\/]bootstrap-hook\.(?:js|ts)$/;
 const ZCODE_MCP_ENTRY_RE = /(?:^|[\\/])zcode[\\/]mcp-entry\.(?:js|ts)$/;
 
+// #9979: upstream getDataBaseDir() = ZCODE_DATA_BASE_DIR > home,
+// getZCodeDataRootDir() = join(base, ".zcode") — share the same derivation as
+// client-config so install/status/doctor read the file ZCode itself reads.
 function zcodeUserConfigFile(): string {
-    return path.join(os.homedir(), ".zcode", "cli", "config.json");
+    return path.join(zcodeDataRoot(process.env), "cli", "config.json");
 }
 
 function zcodeAsPlain(value: unknown): Record<string, unknown> | undefined {
@@ -2204,7 +1961,7 @@ function isOursZcodeMcpServer(server: unknown): boolean {
     return !!s && s.type === "stdio" && zcodeArgsMatch(s.args, ZCODE_MCP_ENTRY_RE);
 }
 
-/** Managed-block apply for ~/.zcode/cli/config.json (#1145). Pure over the
+/** Managed-block apply for <zcodeDataRoot>/cli/config.json (#1145). Pure over the
  *  parsed doc: enables hooks, upserts our SessionStart entry, and owns ONLY
  *  mcp.servers.bili when it already points at our dist — a user's own "bili"
  *  server throws instead of being clobbered (§7.3). */
