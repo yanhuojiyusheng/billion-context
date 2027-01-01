@@ -160,210 +160,7 @@ const PLUGIN_REQUEST_AGENT_HEADER = "x-bili-plugin-agent";
 /** #6880: the host's declared PURPOSE for the dispatch (dsh stamps
  *  GenerateOptions.purpose verbatim — "session-title", "compaction",
  *  "auto-review", "timeline-report", ...; its contract: ordinary
- *  conversation requests leave it unset). Carries the side/main intent
- *  that content-guessing used to approximate: a PLUGIN-ANNOUNCED request
- *  with a non-empty purpose is a side request by declaration, no per-feature
- *  template matching needed (the content recognizers stay as the fallback
- *  for pre-#6880 plugin installs). Honored only behind the x-bili-plugin
- *  marker, same trust discipline as the conversation header: an unannounced
- *  client's purpose header is inert telemetry. */
-const PLUGIN_PURPOSE_HEADER = "x-bili-plugin-purpose";
-/** #6880 v2 wire: the post-#6883 dsh plugin stamps this sentinel for MAIN
- *  turns (dsh leaves GenerateOptions.purpose unset for ordinary conversation,
- *  so no real dsh purpose can collide with it). PRESENCE of the header in any
- *  value is the declaration that this conversation's plugin announces every
- *  dispatch's purpose — main traffic then keys the raw session id directly
- *  (dsh mints one UUID per session, ids never recycle) instead of routing
- *  through the persona-order ladder, and its auxiliary traffic is a declared
- *  side request by the header alone. The sentinel itself is NOT a side:
- *  handle.ts normalizes it back to "absent" before the side classification. */
-export const PLUGIN_PURPOSE_CONVERSATION = "conversation";
-
-const PLUGIN_PROTOCOL_VERSION = 1;
-
-/** #1567: legacy callers without a native tool-call id get a synthetic id.
- *  Their resent compress pair is recognized by range as a summary carrier. */
-const PLUGIN_FOLD_CALLID_PREFIX = "plugin_";
-export function isPluginFoldCallId(callId: string | undefined): boolean {
-    return typeof callId === "string" && callId.startsWith(PLUGIN_FOLD_CALLID_PREFIX);
-}
-
-// #7497: line-format compress args header — "m00150–m0220 optional topic" per
-// the kernel COMPRESS_TOOL contract. Mirrored from the kernel's parseLineEntry
-// acceptance surface (kernel/src/parse-compress-input.ts REF_PAIR_IN_LINE +
-// normalizeLineRef): anchored at line start, m/b refs, the separator set the
-// kernel accepts, m-refs padded to 5 digits. Mirrored, not imported: the host
-// already mirrors kernel rules at its seams (#17 discipline). The `m` flag
-// makes `^` match the start of EACH line (the kernel applies it to one entry's
-// head at a time; here we scan the whole content string for all range blocks).
-const LINE_REF_PAIR = /^([mb]\d{1,7})\s*(?:[-\u2013\u2014\u2026~\u2212\uFF0D]|\.{2,3}|to)\s*([mb]\d{1,7})\b/gim;
-function normalizeLineRef(raw: string): string {
-    const lower = raw.toLowerCase();
-    const digits = lower.slice(1);
-    return lower[0] === "b" ? `b${digits}` : `m${digits.padStart(5, "0")}`;
-}
-
-/** Reconnect legacy plugin blocks before the kernel mistakes their live carriers for orphans. */
-export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessage[]): number {
-    const blocks = new Map<string, typeof session.state.blocks>();
-    for (const block of session.state.blocks) {
-        if (!block.active || !block.startRef || !block.endRef) continue;
-        // #9883: identity keys on the range the call REQUESTED (its args), not
-        // the covered frontier — startRef/endRef now record actual coverage,
-        // which integrity withdrawal / carrier protection can shrink below the
-        // request. requestedStartRef/requestedEndRef preserve the request; legacy
-        // blocks fall back to startRef/endRef (which held the request pre-#9883).
-        const key = JSON.stringify([block.requestedStartRef ?? block.startRef, block.requestedEndRef ?? block.endRef]);
-        const sameRange = blocks.get(key) ?? [];
-        sameRange.push(block);
-        blocks.set(key, sameRange);
-    }
-    const calls = new Map<string, Set<string>>();
-    const results = new Map(messages.filter((m) => m.contentType === "tool-result" && m.toolCallId).map((m) => [m.toolCallId!, m.text ?? ""]));
-    for (const message of messages) {
-        if (message.contentType !== "tool-call" || !message.toolCallId || normalizeToolName(message.toolName ?? "") !== COMPRESS_TOOL_NAME) continue;
-        try {
-            const args = JSON.parse(message.text ?? "") as { content?: unknown; startId?: unknown; endId?: unknown };
-            const ranges: Array<{ startId: string; endId: string }> = [];
-            if (Array.isArray(args?.content)) {
-                for (const range of args.content) {
-                    if (range && typeof range.startId === "string" && typeof range.endId === "string") {
-                        ranges.push({ startId: range.startId, endId: range.endId });
-                    }
-                }
-            } else if (typeof args?.content === "string") {
-                // #7497: line format — content is a plain string of line blocks
-                // ("m00150–m0220 topic\n<summary>…"). Extract the range from each
-                // header line (aligned with the kernel's parseLineEntry surface).
-                // Previously this fell through to the flat {startId,endId} branch
-                // and matched nothing, so line-format plugin_ blocks were never
-                // reconciled and the kernel judged their re-sent carriers orphans.
-                for (const m of args.content.matchAll(LINE_REF_PAIR)) {
-                    ranges.push({ startId: normalizeLineRef(m[1]!), endId: normalizeLineRef(m[2]!) });
-                }
-            } else if (typeof args?.startId === "string" && typeof args?.endId === "string") {
-                ranges.push({ startId: args.startId, endId: args.endId });
-            }
-            for (const range of ranges) {
-                const key = JSON.stringify([range.startId, range.endId]);
-                if (!blocks.has(key)) continue;
-                const ids = calls.get(key) ?? new Set<string>();
-                ids.add(message.toolCallId);
-                calls.set(key, ids);
-            }
-        } catch { /* Invalid historical arguments cannot establish ownership. */ }
-    }
-    let changed = 0;
-    for (const [key, sameRange] of blocks) {
-        const block = sameRange[0]!;
-        const ids = calls.get(key);
-        if (sameRange.length !== 1 || !isPluginFoldCallId(block.compressCallId) || ids?.size !== 1) continue;
-        const id = ids.values().next().value!;
-        const receipt = results.get(id);
-        if (!receipt?.startsWith("[Compressed ") || !receipt.split("\n").some((line) => line.startsWith(` · ${block.blockId} full summary `))) continue;
-        block.compressCallId = id;
-        changed++;
-    }
-    if (changed > 0) markDirty(session);
-    return changed;
-}
-
-const VERSION = (() => {
-    // #8131 / KDD #26: chunk-safe, same depth ladder as PROXY_VERSION above.
-    const here = fileURLToPath(import.meta.url);
-    for (const rel of ["..", "../..", "../../.."]) {
-        try {
-            return (JSON.parse(fs.readFileSync(path.join(path.dirname(here), rel, "package.json"), "utf8")).version as string) ?? "dev";
-        } catch {
-            // next depth, then "dev"
-        }
-    }
-    return "dev";
-})();
-
-function headerValue(headers: Record<string, string | string[] | undefined>, name: string): string | undefined {
-    const v = headers[name];
-    const s = typeof v === "string" ? v : Array.isArray(v) ? v[0] : undefined;
-    const t = s?.trim();
-    return t && t.length > 0 ? t : undefined;
-}
-
-export function pluginPurposeHeader(headers: Record<string, string | string[] | undefined>): string | undefined {
-    // #6880: purpose is a protocol-internal steering signal — honoring it
-    // without the plugin announcement would let any client that can reach
-    // the endpoint opt its traffic out of the session pipeline. A real
-    // plugin sends the marker and the purpose together.
-    return pluginAgentHeader(headers) !== undefined ? headerValue(headers, PLUGIN_PURPOSE_HEADER) : undefined;
-}
-
-export function pluginAgentHeader(headers: Record<string, string | string[] | undefined>): string | undefined {
-    return headerValue(headers, PLUGIN_AGENT_HEADER);
-}
-
-export function pluginConversationHeader(headers: Record<string, string | string[] | undefined>): string | undefined {
-    return headerValue(headers, PLUGIN_CONVERSATION_HEADER);
-}
-
-/** The plugin reports its agent's own model context window (what the agent
- *  configured, e.g. a pinned/overridden contextWindow). It replaces the
- *  native-window source (built-in table / models.dev registry) in the config
- *  cascade — operator tuning (compress.modelContextLimit) still outranks it. */
-function pluginContextWindowHeader(headers: Record<string, string | string[] | undefined>): number | undefined {
-    const raw = headerValue(headers, PLUGIN_CONTEXT_WINDOW_HEADER);
-    if (raw === undefined) return undefined;
-    const n = Number.parseInt(raw, 10);
-    return Number.isFinite(n) && n > 0 ? n : undefined;
-}
-
-/** The reported window is honored ONLY from a request that also announces
- *  itself as a plugin (x-bili-plugin). This header is protocol-internal:
- *  honoring it from a plain (non-plugin) client would let anyone who can
- *  reach the endpoint rewrite the nudge denominator. A real plugin sends
- *  both headers together (see the manifest's `headers` block). */
-export function pluginReportedContextWindow(headers: Record<string, string | string[] | undefined>): number | undefined {
-    return pluginAgentHeader(headers) !== undefined ? pluginContextWindowHeader(headers) : undefined;
-}
-
-/** Configured max output tokens (runtime-info protocol #955). Same gate as
- *  the window header: a plain client must not be able to move the proxy's
- *  output-headroom reservation by name. Used only when the request body
- *  carries no max_tokens of its own — the wire value always wins. */
-export function pluginReportedMaxOutput(headers: Record<string, string | string[] | undefined>): number | undefined {
-    const raw = pluginAgentHeader(headers) === undefined ? undefined : headerValue(headers, PLUGIN_MAX_OUTPUT_HEADER);
-    if (raw === undefined) return undefined;
-    const n = Number.parseInt(raw, 10);
-    return Number.isFinite(n) && n > 0 ? n : undefined;
-}
-
-/** Current model id (runtime-info protocol #955). Informational + lets the
- *  proxy correlate the per-agent runtime table with the request's model
- *  before trusting the table's window. Same plugin gate. */
-export function pluginReportedModel(headers: Record<string, string | string[] | undefined>): string | undefined {
-    if (pluginAgentHeader(headers) === undefined) return undefined;
-    const raw = headerValue(headers, PLUGIN_MODEL_HEADER);
-    return raw !== undefined && /^\S{1,256}$/.test(raw) ? raw : undefined;
-}
-
-/** #1699: per-request persona id, honored ONLY from an announced plugin (same
- *  gate as window/model): a plain client must not be able to change request
- *  classification by name. A real plugin stamps both headers. */
-export function pluginRequestAgentHeader(headers: Record<string, string | string[] | undefined>): string | undefined {
-    if (pluginAgentHeader(headers) === undefined) return undefined;
-    return headerValue(headers, PLUGIN_REQUEST_AGENT_HEADER);
-}
-
-/** #4855: the plugin asks the proxy to serve compression on this request (identity + budget stay
- *  plugin-bound). Gated on the agent marker so a plain client cannot flip the channel by name. */
-export function pluginCompressionProxyHeader(headers: Record<string, string | string[] | undefined>): boolean {
-    if (pluginAgentHeader(headers) === undefined) return false;
-    return headerValue(headers, PLUGIN_COMPRESSION_HEADER) === "proxy";
-}
-
-/** #956 hardening: per-request plugin window/max-output headers describe the
- *  model the plugin CONFIGURED — when the request body carries a different
- *  model (mid-switch race, or a provider-model composite like
- *  "provider/model"), those headers must not size this request. Match is
- *  exact or on the last path segment (openai-compatible bodies use
+ *  conversation requests leave it unset). Carries the sible bodies use
  *  "provider/model" while plugins stamp the bare model id). A missing model
  *  header keeps the pre-#956 trust (window-only reporters still work). */
 export function pluginHeadersMatchModel(headers: Record<string, string | string[] | undefined>, bodyModel: string | undefined): boolean {
@@ -2133,7 +1930,16 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 }
                 let lastConvRid = 0;
                 for (const r of convAtMax) if (typeof r.rid === "number" && r.rid > lastConvRid) lastConvRid = r.rid;
-                forkToNow = request.forkPoint.rid >= lastConvRid;
+                // #9922: when a fold retired rows AFTER the anchor's birth
+                // (convAtMax is shorter than the view at W) and #9740 books no
+                // carrier row, lastConvRid collapses to the anchor itself. A
+                // time-stamped anchor is a historical point anchor in that
+                // shape; upgrading it to fork-to-now would copy the post-cut
+                // fold into the child. Bare-rid live anchors keep the
+                // last-message shortcut, and so do time-stamped anchors when no
+                // fold landed after W (the normal to-now fork).
+                const foldedAfterAnchor = convAtMax.length < conversationAtW.length;
+                forkToNow = request.forkPoint.rid >= lastConvRid && (request.forkPoint.time === undefined || !foldedAfterAnchor);
                 // #9355 review-A #2: the anchor is the LAST conversation
                 // message, so the child inherits the whole CURRENT conversation
                 // and publishForkSession copies the ledger VERBATIM (tail
